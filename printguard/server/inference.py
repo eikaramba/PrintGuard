@@ -15,6 +15,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -45,6 +46,7 @@ CORE_ML_PROVIDERS = [
     ("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "ALL", "RequireStaticInputShapes": "1"}),
     DEFAULT_CPU_PROVIDER,
 ]
+CORE_ML_SKIPPED_OPTIMIZERS = ["MatMulAddFusion"]
 DEVICE_PRIORITY = ("GPU", "NPU", "CPU")
 SOFTWARE_ADAPTER = (0x1414, 0x8C)
 REGISTERED_LIBRARIES: set[str] = set()
@@ -148,6 +150,18 @@ def _measure_concurrency(model: Model, shape: tuple[int, ...]) -> tuple[int, flo
         workers = min(workers * 2, ceiling)
 
 
+def _model_paths(path: Path) -> dict[str, Path]:
+    stages = ("model", "screen", "verify") if path.parent.name == "standard" else ("model",)
+    return {stage: path.with_stem(stage) for stage in stages}
+
+
+def _benchmark_stages(run: Callable[[np.ndarray, str], np.ndarray], shapes: dict[str, tuple[int, ...]]) -> tuple[int, float]:
+    for stage, shape in shapes.items():
+        if stage != "model" and not np.isfinite(run(np.zeros(shape, dtype=np.float32), stage)).all():
+            raise ValueError(f"{stage} returned a non-finite output")
+    return _measure_concurrency(lambda tensor: run(tensor, "model"), shapes["model"])
+
+
 class OnnxInference:
     """Runs the ONNX model through the fastest execution provider that can run it.
 
@@ -162,7 +176,9 @@ class OnnxInference:
     nil for any path holding a space, so a cache under `~/Library/Application
     Support` fails every session it is meant to speed up - and the desktop app,
     which is where that path is used, could not start at all. Compiling costs
-    about 0.2s per session.
+    up to 1s per session. ONNX Runtime's MatMulAddFusion is left out there,
+    since the reshapes it adds take Core ML 10s to compile in each of
+    Standard's TinyViT models, and the hub is frozen while a session builds.
 
     Attributes:
         device: Name of the hardware the model runs on.
@@ -175,7 +191,7 @@ class OnnxInference:
     def __init__(self, model_path: Path) -> None:
         self.skipped: list[str] = []
         self._resources = ExitStack()
-        self._model_path = str(model_path)
+        self._paths = _model_paths(model_path)
         self._register_plugins()
         if sys.platform == "win32":
             self._register_windows_providers()
@@ -188,7 +204,7 @@ class OnnxInference:
         if devices:
             logger.info("execution providers offer: %s", ", ".join(label for label, _ in accelerated))
         elif "CoreMLExecutionProvider" in ort.get_available_providers():
-            accelerated = [("Apple Core ML", partial(self._session_on, [], CORE_ML_PROVIDERS))]
+            accelerated = [("Apple Core ML", partial(self._session_on, [], CORE_ML_PROVIDERS, CORE_ML_SKIPPED_OPTIMIZERS))]
         else:
             accelerated = [(label, partial(self._amd_session, provider)) for label, provider in self._amd_providers()]
         for label, build in accelerated:
@@ -239,8 +255,8 @@ class OnnxInference:
         named = (("AMD GPU", "MIGraphXExecutionProvider"), ("AMD GPU", "ROCMExecutionProvider"))
         return [(label, provider) for label, provider in named if provider in available]
 
-    def _amd_session(self, provider: str) -> ort.InferenceSession:
-        """Builds a session on a named AMD provider, refusing one it dropped.
+    def _amd_session(self, provider: str) -> dict[str, ort.InferenceSession]:
+        """Builds the sessions on a named AMD provider, refusing one it dropped.
 
         ONNX Runtime answers a provider it cannot start by keeping the CPU in the
         session rather than failing it, which would leave the compute readout naming
@@ -253,27 +269,36 @@ class OnnxInference:
         Raises:
             OSError: The session kept a provider other than the one named.
         """
-        session = self._session_on([], [provider, DEFAULT_CPU_PROVIDER])
-        kept = session.get_providers()
-        if not kept or kept[0] != provider:
-            raise OSError(f"the session kept {kept[0] if kept else 'no provider'} rather than {provider}")
-        return session
+        sessions = self._session_on([], [provider, DEFAULT_CPU_PROVIDER])
+        for session in sessions.values():
+            kept = session.get_providers()
+            if not kept or kept[0] != provider:
+                raise OSError(f"the session kept {kept[0] if kept else 'no provider'} rather than {provider}")
+        return sessions
 
     def _session_on(
-        self, devices: list[ort.OrtEpDevice], providers: list[str | tuple[str, dict[str, str]]] | None = None
-    ) -> ort.InferenceSession:
+        self,
+        devices: list[ort.OrtEpDevice],
+        providers: list[str | tuple[str, dict[str, str]]] | None = None,
+        skipped_optimizers: list[str] | None = None,
+    ) -> dict[str, ort.InferenceSession]:
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         if devices:
             options.add_provider_for_devices(devices, {})
-        return ort.InferenceSession(self._model_path, sess_options=options, providers=providers, enable_fallback=0)
+        return {
+            stage: ort.InferenceSession(
+                str(path), sess_options=options, providers=providers, enable_fallback=0, disabled_optimizers=skipped_optimizers
+            )
+            for stage, path in self._paths.items()
+        }
 
-    def _benchmark(self, session: ort.InferenceSession) -> None:
-        self._session = session
-        model_input = session.get_inputs()[0]
-        self._input_name = model_input.name
-        self.measured = _measure_concurrency(self.run, tuple(model_input.shape))
-        session.enable_fallback()
+    def _benchmark(self, sessions: dict[str, ort.InferenceSession]) -> None:
+        self._sessions = sessions
+        self._inputs = {stage: session.get_inputs()[0] for stage, session in sessions.items()}
+        self.measured = _benchmark_stages(self.run, {stage: tuple(info.shape) for stage, info in self._inputs.items()})
+        for session in sessions.values():
+            session.enable_fallback()
 
     def _register_plugins(self) -> None:
         _preload_cuda_runtime()
@@ -315,13 +340,13 @@ class OnnxInference:
                 continue
             _register_library(provider.name, library)
 
-    def run(self, tensor: np.ndarray) -> np.ndarray:
-        """Returns the model's first output for one preprocessed frame."""
-        return self._session.run(None, {self._input_name: tensor})[0][0].copy()
+    def run(self, tensor: np.ndarray, stage: str = "model") -> np.ndarray:
+        """Returns the stage's first output for one preprocessed frame."""
+        return self._sessions[stage].run(None, {self._inputs[stage].name: tensor})[0][0].copy()
 
     def close(self) -> None:
         """Releases provider runtimes held for the session lifetime."""
-        self._session = None
+        self._sessions.clear()
         self._resources.close()
 
 
@@ -345,24 +370,25 @@ class LiteRtInference:
     skipped: list[str] = []
 
     def __init__(self, model_path: Path) -> None:
-        self._model = model_path.read_bytes()
+        self._models = {stage: path.read_bytes() for stage, path in _model_paths(model_path).items()}
         self._interpreters = threading.local()
-        probe = Interpreter(model_content=self._model, num_threads=1)
-        model_input = probe.get_input_details()[0]
-        self._input_index = model_input["index"]
-        self._output_index = probe.get_output_details()[0]["index"]
-        self.measured = _measure_concurrency(self.run, tuple(int(side) for side in model_input["shape"]))
+        shapes = {}
+        for stage, model in self._models.items():
+            probe = Interpreter(model_content=model, num_threads=1)
+            shapes[stage] = tuple(int(side) for side in probe.get_input_details()[0]["shape"])
+        self.measured = _benchmark_stages(self.run, shapes)
 
-    def run(self, tensor: np.ndarray) -> np.ndarray:
-        """Returns the model's first output for one preprocessed frame."""
-        interpreter = getattr(self._interpreters, "interpreter", None)
-        if interpreter is None:
-            interpreter = Interpreter(model_content=self._model, num_threads=1)
+    def run(self, tensor: np.ndarray, stage: str = "model") -> np.ndarray:
+        """Returns the stage's first output for one preprocessed frame."""
+        if not hasattr(self._interpreters, stage):
+            interpreter = Interpreter(model_content=self._models[stage], num_threads=1)
             interpreter.allocate_tensors()
-            self._interpreters.interpreter = interpreter
-        interpreter.set_tensor(self._input_index, tensor)
+            indices = interpreter.get_input_details()[0]["index"], interpreter.get_output_details()[0]["index"]
+            setattr(self._interpreters, stage, (interpreter, *indices))
+        interpreter, input_index, output_index = getattr(self._interpreters, stage)
+        interpreter.set_tensor(input_index, tensor)
         interpreter.invoke()
-        return interpreter.get_tensor(self._output_index)[0].copy()
+        return interpreter.get_tensor(output_index)[0].copy()
 
     def close(self) -> None:
         """Drops the per-thread interpreters."""
@@ -395,6 +421,12 @@ class Inference:
 
     def __init__(self, model_dir: Path, runtime: InferenceRuntime) -> None:
         self.assets = load_assets(model_dir)
+        if model_dir.name == "standard":
+            meta = json.loads((model_dir / "metadata.json").read_text())
+            screen = meta["screen"]
+            self._screen_assets = replace(self.assets, size=screen["center_crop_px"], resize_shortest=screen["resize_shortest_edge_px"])
+            self._margin = screen["margin"]
+            self._verify_threshold = meta["verify"]["threshold"]
         candidates: list[OnnxInference | LiteRtInference] = []
         if runtime in ("auto", "onnx"):
             candidates.append(OnnxInference(model_dir / "model.onnx"))
@@ -434,12 +466,33 @@ class Inference:
         Returns:
             The ``vision.classify`` result.
         """
+        return vision.classify(await self._run(rgb, self.assets), self.assets)
+
+    async def screen(self, rgb: np.ndarray) -> bool:
+        """Checks whether a quiet scene needs Standard's main detector."""
+        output = await self._run(rgb, self._screen_assets, "screen")
+        if not np.isfinite(output).all():
+            raise ValueError("the model returned a non-finite output")
+        return bool(output[1] >= self._margin)
+
+    async def confirm(self, rgb: np.ndarray) -> float:
+        """Checks a possible alert against the whole view.
+
+        Returns:
+            The highest alert threshold the whole view supports: any of them
+            once it passes the model's own check, and its score below that, so
+            a monitor set lower is held to its own threshold.
+        """
+        output = await self._run(rgb, self.assets, "verify")
+        score = vision.classify(output, self.assets)["defect_score"]
+        return 1.0 if score >= self._verify_threshold else score
+
+    async def _run(self, rgb: np.ndarray, assets: vision.Assets, stage: str = "model") -> np.ndarray:
         self._running += 1
         self._idle.clear()
         try:
-            tensor = await asyncio.to_thread(vision.preprocess, rgb, self.assets)
-            output = await asyncio.get_running_loop().run_in_executor(self._pool, self._selected.run, tensor)
-            return vision.classify(output, self.assets)
+            tensor = await asyncio.to_thread(vision.preprocess, rgb, assets, whole=stage == "verify")
+            return await asyncio.get_running_loop().run_in_executor(self._pool, self._selected.run, tensor, stage)
         finally:
             self._running -= 1
             if not self._running:
